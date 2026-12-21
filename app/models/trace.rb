@@ -242,51 +242,33 @@ class Trace < ApplicationRecord
       f_lat = 0
       f_lon = 0
       first = true
+      min_lat = max_lat = min_lon = max_lon = nil
 
       # If there are any existing points for this trace then delete them
       Tracepoint.where(:trace => id).delete_all
 
-      gpx.points.each_slice(1_000) do |points|
-        # Gather the trace points together for a bulk import
-        tracepoints = []
+      # The points go to a temporary table, and from there to gpx_tracks as
+      # linestrings. The table only lives until the end of the transaction.
+      transaction do
+        create_points_table
 
-        points.each do |point|
+        gpx.points.each_slice(1_000) do |points|
           if first
-            f_lat = point.latitude
-            f_lon = point.longitude
+            f_lat = points.first.latitude
+            f_lon = points.first.longitude
             first = false
           end
 
-          tp = Tracepoint.new
-          tp.lat = point.latitude
-          tp.lon = point.longitude
-          tp.altitude = point.altitude
-          tp.timestamp = point.timestamp
-          tp.gpx_id = id
-          tp.trackid = point.segment
-          tracepoints << tp
+          min_lat, max_lat = [min_lat, max_lat, *points.map(&:latitude)].compact.minmax
+          min_lon, max_lon = [min_lon, max_lon, *points.map(&:longitude)].compact.minmax
+
+          insert_points(points)
         end
 
-        # Run the before_save and before_create callbacks, and then import them in bulk with activerecord-import
-        tracepoints.each do |tp|
-          tp.run_callbacks(:save) { false }
-          tp.run_callbacks(:create) { false }
-        end
-
-        Tracepoint.import!(tracepoints)
+        TraceLinestringJob.perform_now(self, "trace_points") if gpx.actual_points.positive?
       end
 
       if gpx.actual_points.positive?
-        max_lat = Tracepoint.where(:trace => id).maximum(:latitude)
-        min_lat = Tracepoint.where(:trace => id).minimum(:latitude)
-        max_lon = Tracepoint.where(:trace => id).maximum(:longitude)
-        min_lon = Tracepoint.where(:trace => id).minimum(:longitude)
-
-        max_lat = max_lat.to_f / 10000000
-        min_lat = min_lat.to_f / 10000000
-        max_lon = max_lon.to_f / 10000000
-        min_lon = min_lon.to_f / 10000000
-
         self.latitude = f_lat
         self.longitude = f_lon
         image.attach(:io => gpx.picture(min_lat, min_lon, max_lat, max_lon, gpx.actual_points), :filename => "#{id}.gif", :content_type => "image/gif")
@@ -311,6 +293,41 @@ class Trace < ApplicationRecord
   end
 
   private
+
+  # Creates the temporary table that holds the points of the trace during the
+  # import. It has the columns of gps_points that TraceLinestringJob reads.
+  def create_points_table
+    connection = ApplicationRecord.connection
+
+    connection.execute("DROP TABLE IF EXISTS pg_temp.trace_points")
+    connection.execute(<<~SQL.squish)
+      CREATE TEMPORARY TABLE trace_points (
+        gpx_id bigint NOT NULL,
+        trackid integer NOT NULL,
+        latitude integer NOT NULL,
+        longitude integer NOT NULL,
+        altitude double precision,
+        "timestamp" timestamp without time zone
+      ) ON COMMIT DROP
+    SQL
+  end
+
+  # Saves the points in the temporary table. The coordinates are saved as
+  # integers, as in gps_points.
+  def insert_points(points)
+    connection = ApplicationRecord.connection
+
+    rows = points.map do |point|
+      values = [id, point.segment, (point.latitude * GeoRecord::SCALE).round, (point.longitude * GeoRecord::SCALE).round, point.altitude, point.timestamp]
+
+      "(#{values.map { |value| connection.quote(value) }.join(', ')})"
+    end
+
+    connection.execute(<<~SQL.squish)
+      INSERT INTO trace_points (gpx_id, trackid, latitude, longitude, altitude, "timestamp")
+      VALUES #{rows.join(', ')}
+    SQL
+  end
 
   def content_type(file)
     file_type = Open3.capture2("/usr/bin/file", "-Lb", file).first.chomp

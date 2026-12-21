@@ -33,8 +33,12 @@ class TraceLinestringJob < ApplicationJob
   # Segments do not share the border point. To draw a full track, join them in order
   # by trackid and segment.
   #
+  # The points are read from the given table. The import of a trace passes its
+  # temporary table, which has the same columns as gps_points. The default,
+  # gps_points, is only used to backfill old traces.
+  #
   # Returns the number of segments written.
-  def perform(trace)
+  def perform(trace, table = "gps_points")
     sql = <<~SQL.squish
       INSERT INTO gpx_tracks (gpx_id, trackid, segment, geom, started_at, ended_at)
       SELECT gpx_id, trackid, segment,
@@ -77,7 +81,7 @@ class TraceLinestringJob < ApplicationJob
                                     latitude / #{GeoRecord::SCALE}.0,
                                     COALESCE(altitude, 0),
                                     COALESCE(EXTRACT(EPOCH FROM "timestamp"), '-infinity')) AS pt
-                FROM gps_points
+                FROM #{ApplicationRecord.connection.quote_table_name(table)}
                 WHERE gpx_id = $1
               ) points
             ) jumps
